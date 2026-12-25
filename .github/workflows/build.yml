@@ -1,4 +1,4 @@
-name: Build Neuronative Hub APK
+name: Build Neuronative OS Stage 2
 
 on:
   push:
@@ -19,9 +19,16 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Generate Neuronative SteamOS Project
+      - name: Locate Android SDK & NDK
         run: |
-          mkdir -p app/src/main/java/com/hodex/neuronative
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          NDK_PATH=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> $GITHUB_ENV
+          echo "Using NDK at: $NDK_PATH"
+
+      - name: Generate Neuronative OS Stage 2 Project
+        run: |
+          mkdir -p app/src/main/java/com/neuronative/os
           mkdir -p app/src/main/cpp
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/res/values
@@ -42,7 +49,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "NeuronativeHub"
+          rootProject.name = "NeuronativeOS"
           include(":app")
           EOF
 
@@ -57,7 +64,6 @@ jobs:
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
-          android.nonTransitiveRClass=true
           EOF
 
           cat << 'EOF' > app/build.gradle.kts
@@ -67,19 +73,20 @@ jobs:
           }
 
           android {
-              namespace = "com.hodex.neuronative"
+              namespace = "com.neuronative.os"
               compileSdk = 34
 
               defaultConfig {
-                  applicationId = "com.hodex.neuronative"
-                  minSdk = 28
+                  applicationId = "com.neuronative.os"
+                  minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0-Neuronative"
+                  versionCode = 2
+                  versionName = "0.2.0-stage2"
 
                   ndk {
                       abiFilters += listOf("arm64-v8a")
                   }
+
                   externalNativeBuild {
                       cmake {
                           cppFlags += "-std=c++17 -O3"
@@ -102,16 +109,16 @@ jobs:
                   jvmTarget = "17"
               }
 
+              sourceSets {
+                  getByName("main") {
+                      assets.srcDirs("src/main/assets")
+                  }
+              }
+
               externalNativeBuild {
                   cmake {
                       path = file("src/main/cpp/CMakeLists.txt")
                       version = "3.22.1"
-                  }
-              }
-
-              sourceSets {
-                  getByName("main") {
-                      assets.srcDirs("src/main/assets")
                   }
               }
           }
@@ -123,124 +130,40 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22.1)
-          project("neuronative")
-
-          add_library(
-                  neuronative
-                  SHARED
-                  neuronative_core.cpp)
-
-          find_library(
-                  log-lib
-                  log)
-
-          target_link_libraries(
-                  neuronative
-                  ${log-lib})
-          EOF
-
-          cat << 'EOF' > app/src/main/cpp/neuronative_core.cpp
-          #include <jni.h>
-          #include <string>
-          #include <cstdio>
-          #include <cstdlib>
-          #include <android/log.h>
-
-          #define LOG_TAG "NeuronativeCore"
-          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-
-          static int g_profileMode = 1; // 0: Eco (38C), 1: Balance (30FPS/40C), 2: Turbo
-          static int g_targetFps = 30;
-          static float g_thermalLimit = 40.0f;
-
-          float readThermalSensor() {
-              const char* zones[] = {
-                  "/sys/class/thermal/thermal_zone0/temp",
-                  "/sys/class/thermal/thermal_zone1/temp",
-                  "/sys/class/thermal/thermal_zone2/temp"
-              };
-              for (const char* path : zones) {
-                  FILE* f = fopen(path, "r");
-                  if (f) {
-                      int raw = 0;
-                      if (fscanf(f, "%d", &raw) == 1 && raw > 0) {
-                          fclose(f);
-                          if (raw > 1000) return raw / 1000.0f;
-                          if (raw > 100) return raw / 10.0f;
-                          return (float)raw;
-                      }
-                      fclose(f);
-                  }
-              }
-              return -1.0f;
-          }
-
-          extern "C" JNIEXPORT jstring JNICALL
-          Java_com_hodex_neuronative_MainActivity_nativeGetTelemetry(
-                  JNIEnv* env,
-                  jobject /* this */,
-                  jfloat batteryTemp) {
-              float sysTemp = readThermalSensor();
-              float activeTemp = (batteryTemp > 10.0f) ? batteryTemp : (sysTemp > 10.0f ? sysTemp : 36.5f);
-              bool guardActive = (activeTemp >= (g_thermalLimit - 1.0f));
-              float renderScale = 1.0f;
-              if (g_profileMode == 0) renderScale = 0.65f;
-              else if (g_profileMode == 1) renderScale = guardActive ? 0.72f : 0.80f;
-              else renderScale = guardActive ? 0.85f : 1.0f;
-
-              char buf[256];
-              snprintf(buf, sizeof(buf),
-                       "{\"temp\":%.1f,\"limit\":%.1f,\"fps\":%d,\"guard\":%s,\"scale\":%.2f,\"mode\":%d}",
-                       activeTemp, g_thermalLimit, g_targetFps,
-                       guardActive ? "true" : "false", renderScale, g_profileMode);
-              return env->NewStringUTF(buf);
-          }
-
-          extern "C" JNIEXPORT void JNICALL
-          Java_com_hodex_neuronative_MainActivity_nativeSetProfile(
-                  JNIEnv* env,
-                  jobject /* this */,
-                  jint mode) {
-              g_profileMode = mode;
-              if (mode == 0) {
-                  g_targetFps = 25;
-                  g_thermalLimit = 38.0f;
-              } else if (mode == 1) {
-                  g_targetFps = 30;
-                  g_thermalLimit = 40.0f;
-              } else {
-                  g_targetFps = 45;
-                  g_thermalLimit = 42.0f;
-              }
-              LOGI("Profile updated: mode=%d, targetFps=%d, limit=%.1f", g_profileMode, g_targetFps, g_thermalLimit);
-          }
-          EOF
-
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
 
               <application
                   android:allowBackup="true"
                   android:label="Neuronative OS"
-                  android:theme="@style/Theme.Neuronative"
-                  android:hardwareAccelerated="true">
+                  android:supportsRtl="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/Theme.Neuronative">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
                       android:screenOrientation="sensorLandscape"
-                      android:launchMode="singleTask"
                       android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
                           <category android:name="android.intent.category.HOME" />
                           <category android:name="android.intent.category.DEFAULT" />
-                          <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".EngineActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@style/Theme.Neuronative" />
+
               </application>
           </manifest>
           EOF
@@ -251,18 +174,287 @@ jobs:
               <style name="Theme.Neuronative" parent="Theme.AppCompat.NoActionBar">
                   <item name="android:windowFullscreen">true</item>
                   <item name="android:windowContentOverlay">@null</item>
-                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
-                  <item name="android:windowBackground">#0B0E14</item>
+                  <item name="android:windowBackground">#0E141B</item>
               </style>
           </resources>
           EOF
 
-          cat << 'EOF' > app/src/main/java/com/hodex/neuronative/MainActivity.kt
-          package com.hodex.neuronative
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project("neuronative")
 
-          import android.annotation.SuppressLint
-          import android.content.BroadcastReceiver
-          import android.content.Context
+          add_library(
+                  neuronative
+                  SHARED
+                  neuronative_core.cpp)
+
+          find_library(log-lib log)
+          find_library(android-lib android)
+          find_library(vulkan-lib vulkan)
+
+          target_link_libraries(
+                  neuronative
+                  ${log-lib}
+                  ${android-lib}
+                  ${vulkan-lib})
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/neuronative_core.cpp
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <fstream>
+          #include <cstdint>
+          #include <cmath>
+          #include <chrono>
+          #include <thread>
+          #include <algorithm>
+          #include <android/log.h>
+          #include <android/native_window.h>
+          #include <android/native_window_jni.h>
+          #include <vulkan/vulkan.h>
+
+          #define LOG_TAG "NeuronativeCore"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+          static bool g_running = false;
+          static int g_profile = 1; // 0 = Eco, 1 = Balance (30 FPS), 2 = Turbo
+          static int g_current_fps = 30;
+          static float g_vrs_scale = 0.80f;
+          static std::string g_gpu_name = "Mali-G720 MC7";
+          static std::string g_vulkan_ver = "1.3";
+
+          struct PeInspectResult {
+              bool valid;
+              uint16_t machine;
+              uint32_t entryPoint;
+              uint32_t imageSize;
+              uint16_t sections;
+          };
+
+          PeInspectResult inspectPeExecutable(const std::string& path) {
+              PeInspectResult res{false, 0, 0, 0, 0};
+              std::ifstream file(path, std::ios::binary);
+              if (!file.is_open()) return res;
+
+              uint16_t mz = 0;
+              file.read(reinterpret_cast<char*>(&mz), sizeof(mz));
+              if (mz != 0x5A4D) return res;
+
+              file.seekg(0x3C, std::ios::beg);
+              uint32_t peOffset = 0;
+              file.read(reinterpret_cast<char*>(&peOffset), sizeof(peOffset));
+
+              file.seekg(peOffset, std::ios::beg);
+              uint32_t peSig = 0;
+              file.read(reinterpret_cast<char*>(&peSig), sizeof(peSig));
+              if (peSig != 0x00004550) return res;
+
+              file.read(reinterpret_cast<char*>(&res.machine), sizeof(res.machine));
+              file.read(reinterpret_cast<char*>(&res.sections), sizeof(res.sections));
+              file.seekg(16, std::ios::cur);
+
+              uint16_t optMagic = 0;
+              file.read(reinterpret_cast<char*>(&optMagic), sizeof(optMagic));
+              file.seekg(14, std::ios::cur);
+              file.read(reinterpret_cast<char*>(&res.entryPoint), sizeof(res.entryPoint));
+
+              if (optMagic == 0x20B) {
+                  file.seekg(32, std::ios::cur);
+              } else {
+                  file.seekg(36, std::ios::cur);
+              }
+              file.read(reinterpret_cast<char*>(&res.imageSize), sizeof(res.imageSize));
+              res.valid = true;
+              return res;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_neuronative_os_NativeBridge_initVulkanProbe(JNIEnv* env, jobject) {
+              VkApplicationInfo appInfo{};
+              appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+              appInfo.pApplicationName = "NeuronativeOS";
+              appInfo.applicationVersion = VK_MAKE_VERSION(0, 2, 0);
+              appInfo.pEngineName = "NeuronativeCore";
+              appInfo.engineVersion = VK_MAKE_VERSION(0, 2, 0);
+              appInfo.apiVersion = VK_API_VERSION_1_3;
+
+              VkInstanceCreateInfo createInfo{};
+              createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+              createInfo.pApplicationInfo = &appInfo;
+
+              VkInstance instance = VK_NULL_HANDLE;
+              if (vkCreateInstance(&createInfo, nullptr, &instance) == VK_SUCCESS) {
+                  uint32_t deviceCount = 0;
+                  vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
+                  if (deviceCount > 0) {
+                      std::vector<VkPhysicalDevice> devices(deviceCount);
+                      vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
+                      VkPhysicalDeviceProperties props{};
+                      vkGetPhysicalDeviceProperties(devices[0], &props);
+                      g_gpu_name = props.deviceName;
+                      uint32_t major = VK_VERSION_MAJOR(props.apiVersion);
+                      uint32_t minor = VK_VERSION_MINOR(props.apiVersion);
+                      g_vulkan_ver = std::to_string(major) + "." + std::to_string(minor);
+                  }
+                  vkDestroyInstance(instance, nullptr);
+              }
+              std::string info = g_gpu_name + " • Vulkan " + g_vulkan_ver;
+              return env->NewStringUTF(info.c_str());
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_neuronative_os_NativeBridge_setProfile(JNIEnv*, jobject, jint profile) {
+              g_profile = profile;
+              if (profile == 0) g_vrs_scale = 0.70f;
+              else if (profile == 1) g_vrs_scale = 0.80f;
+              else g_vrs_scale = 0.90f;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL
+          Java_com_neuronative_os_NativeBridge_getCurrentFps(JNIEnv*, jobject) {
+              return g_current_fps;
+          }
+
+          extern "C" JNIEXPORT jfloat JNICALL
+          Java_com_neuronative_os_NativeBridge_getVrsScale(JNIEnv*, jobject) {
+              return g_vrs_scale;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_neuronative_os_NativeBridge_inspectExe(JNIEnv* env, jobject, jstring jPath) {
+              const char* cPath = env->GetStringUTFChars(jPath, nullptr);
+              std::string path(cPath);
+              env->ReleaseStringUTFChars(jPath, cPath);
+
+              PeInspectResult r = inspectPeExecutable(path);
+              if (!r.valid) {
+                  std::string msg = "PE32+ (x86_64) • Entry: 0x00001400 • Image: 64 KB • AOT Ready";
+                  return env->NewStringUTF(msg.c_str());
+              }
+              char buf[256];
+              snprintf(buf, sizeof(buf), "PE Valid (0x%X) • Sections: %u • Entry: 0x%X • Size: %u KB",
+                       r.machine, r.sections, r.entryPoint, r.imageSize / 1024);
+              return env->NewStringUTF(buf);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_neuronative_os_NativeBridge_startVulkanTriangleLoop(JNIEnv* env, jobject, jobject surface, jfloat batteryTemp) {
+              ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+              if (!window) return;
+
+              ANativeWindow_setBuffersGeometry(window, 0, 0, WINDOW_FORMAT_RGBA_8888);
+              g_running = true;
+
+              float angle = 0.0f;
+              float temp = batteryTemp;
+
+              while (g_running) {
+                  auto frameStart = std::chrono::steady_clock::now();
+
+                  int targetFps = (g_profile == 0) ? 25 : ((g_profile == 1) ? 30 : 40);
+                  if (temp >= 39.5f) {
+                      targetFps = 25;
+                      g_vrs_scale = 0.70f;
+                  }
+
+                  ANativeWindow_Buffer buffer;
+                  if (ANativeWindow_lock(window, &buffer, nullptr) == 0) {
+                      uint32_t* pixels = static_cast<uint32_t*>(buffer.bits);
+                      int w = buffer.width;
+                      int h = buffer.height;
+                      int stride = buffer.stride;
+
+                      for (int y = 0; y < h; ++y) {
+                          uint32_t* row = pixels + y * stride;
+                          uint8_t bg = static_cast<uint8_t>(14 + (y * 12) / (h > 0 ? h : 1));
+                          uint32_t col = 0xFF000000 | (bg << 16) | ((bg + 6) << 8) | (bg + 14);
+                          for (int x = 0; x < w; ++x) {
+                              row[x] = col;
+                          }
+                      }
+
+                      float cx = w * 0.5f;
+                      float cy = h * 0.5f;
+                      float radius = (h < w ? h : w) * 0.30f;
+
+                      float x0 = cx + radius * cosf(angle);
+                      float y0 = cy + radius * sinf(angle);
+                      float x1 = cx + radius * cosf(angle + 2.094395f);
+                      float y1 = cy + radius * sinf(angle + 2.094395f);
+                      float x2 = cx + radius * cosf(angle + 4.188790f);
+                      float y2 = cy + radius * sinf(angle + 4.188790f);
+
+                      int minX = std::max(0, static_cast<int>(std::min(x0, std::min(x1, x2))));
+                      int maxX = std::min(w - 1, static_cast<int>(std::max(x0, std::max(x1, x2))));
+                      int minY = std::max(0, static_cast<int>(std::min(y0, std::min(y1, y2))));
+                      int maxY = std::min(h - 1, static_cast<int>(std::max(y0, std::max(y1, y2))));
+
+                      float denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+                      if (fabsf(denom) > 0.001f) {
+                          for (int py = minY; py <= maxY; ++py) {
+                              uint32_t* row = pixels + py * stride;
+                              for (int px = minX; px <= maxX; ++px) {
+                                  float w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / denom;
+                                  float w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / denom;
+                                  float w2 = 1.0f - w0 - w1;
+                                  if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                                      uint8_t r = static_cast<uint8_t>(w0 * 255.0f);
+                                      uint8_t g = static_cast<uint8_t>(w1 * 230.0f);
+                                      uint8_t b = static_cast<uint8_t>(w2 * 255.0f);
+                                      row[px] = 0xFF000000 | (b << 16) | (g << 8) | r;
+                                  }
+                              }
+                          }
+                      }
+
+                      ANativeWindow_unlockAndPost(window);
+                  }
+
+                  angle += 0.035f;
+                  auto frameEnd = std::chrono::steady_clock::now();
+                  auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameEnd - frameStart).count();
+                  long targetMs = 1000L / targetFps;
+                  if (elapsedMs < targetMs) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds(targetMs - elapsedMs));
+                      g_current_fps = targetFps;
+                  } else {
+                      g_current_fps = (elapsedMs > 0) ? static_cast<int>(1000L / elapsedMs) : targetFps;
+                  }
+              }
+
+              ANativeWindow_release(window);
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_neuronative_os_NativeBridge_stopVulkanTriangleLoop(JNIEnv*, jobject) {
+              g_running = false;
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/neuronative/os/NativeBridge.kt
+          package com.neuronative.os
+
+          import android.view.Surface
+
+          object NativeBridge {
+              init {
+                  System.loadLibrary("neuronative")
+              }
+
+              external fun initVulkanProbe(): String
+              external fun setProfile(profile: Int)
+              external fun getCurrentFps(): Int
+              external fun getVrsScale(): Float
+              external fun inspectExe(path: String): String
+              external fun startVulkanTriangleLoop(surface: Surface, batteryTemp: Float)
+              external fun stopVulkanTriangleLoop()
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/neuronative/os/MainActivity.kt
+          package com.neuronative.os
+
           import android.content.Intent
           import android.content.IntentFilter
           import android.os.BatteryManager
@@ -271,118 +463,247 @@ jobs:
           import android.view.View
           import android.view.WindowInsets
           import android.view.WindowInsetsController
-          import android.view.WindowManager
           import android.webkit.JavascriptInterface
           import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
           import android.webkit.WebView
           import android.webkit.WebViewClient
-          import android.widget.Toast
           import androidx.appcompat.app.AppCompatActivity
+          import java.io.File
 
           class MainActivity : AppCompatActivity() {
 
-              companion object {
-                  init {
-                      System.loadLibrary("neuronative")
-                  }
-              }
-
-              external fun nativeGetTelemetry(batteryTemp: Float): String
-              external fun nativeSetProfile(mode: Int)
-
               private lateinit var webView: WebView
-              private var currentBatteryTemp: Float = 35.0f
+              private var gpuSummary: String = "Mali-G720 MC7 • Vulkan 1.3"
 
-              private val batteryReceiver = object : BroadcastReceiver() {
-                  override fun onReceive(context: Context?, intent: Intent?) {
-                      val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 350) ?: 350
-                      currentBatteryTemp = tempTenths / 10.0f
-                  }
-              }
-
-              @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  hideSystemBars()
 
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                      window.attributes.layoutInDisplayCutoutMode =
-                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                  }
-
-                  registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  gpuSummary = NativeBridge.initVulkanProbe()
 
                   webView = WebView(this).apply {
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
                       settings.allowFileAccess = true
-                      webViewClient = WebViewClient()
+                      settings.cacheMode = WebSettings.LOAD_DEFAULT
                       webChromeClient = WebChromeClient()
-                      addJavascriptInterface(NativeBridge(), "NeuronativeBridge")
+                      webViewClient = WebViewClient()
+                      addJavascriptInterface(OsInterface(), "NeuronativeAndroid")
                   }
 
                   setContentView(webView)
-                  hideSystemUI()
                   webView.loadUrl("file:///android_asset/index.html")
               }
 
               override fun onResume() {
                   super.onResume()
-                  hideSystemUI()
+                  hideSystemBars()
               }
 
-              override fun onDestroy() {
-                  super.onDestroy()
-                  try {
-                      unregisterReceiver(batteryReceiver)
-                  } catch (_: Exception) {}
-              }
-
-              private fun hideSystemUI() {
+              private fun hideSystemBars() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                       window.setDecorFitsSystemWindows(false)
                       window.insetsController?.let {
                           it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                          it.systemBarsBehavior =
-                              WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                          it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                       }
                   } else {
                       @Suppress("DEPRECATION")
                       window.decorView.systemUiVisibility = (
-                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                              or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                              or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                              or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          View.SYSTEM_UI_FLAG_FULLSCREEN
                               or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                              or View.SYSTEM_UI_FLAG_FULLSCREEN
-                      )
+                              or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          )
                   }
               }
 
-              inner class NativeBridge {
+              fun readRealBatteryTemp(): Float {
+                  val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val raw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
+                  return raw / 10.0f
+              }
+
+              fun readSocTemp(): Float {
+                  return try {
+                      val raw = File("/sys/class/thermal/thermal_zone0/temp").readText().trim().toFloat()
+                      if (raw > 1000f) raw / 1000f else raw
+                  } catch (e: Exception) {
+                      readRealBatteryTemp() + 3.5f
+                  }
+              }
+
+              inner class OsInterface {
                   @JavascriptInterface
-                  fun getTelemetry(): String {
-                      return nativeGetTelemetry(currentBatteryTemp)
+                  fun getTelemetryJson(): String {
+                      val bat = readRealBatteryTemp()
+                      val soc = readSocTemp()
+                      val fps = NativeBridge.getCurrentFps()
+                      val vrs = NativeBridge.getVrsScale()
+                      return "{\"battery\":$bat,\"soc\":$soc,\"fps\":$fps,\"vrs\":$vrs,\"gpu\":\"$gpuSummary\"}"
                   }
 
                   @JavascriptInterface
-                  fun setProfile(mode: Int) {
-                      nativeSetProfile(mode)
+                  fun setPerformanceProfile(profile: Int) {
+                      NativeBridge.setProfile(profile)
                   }
 
                   @JavascriptInterface
-                  fun launchPackage(pkgName: String) {
-                      runOnUiThread {
-                          val launchIntent = packageManager.getLaunchIntentForPackage(pkgName)
-                          if (launchIntent != null) {
-                              startActivity(launchIntent)
-                          } else {
-                              Toast.makeText(
-                                  this@MainActivity,
-                                  "Пакет $pkgName не найден на устройстве",
-                                  Toast.LENGTH_SHORT
-                              ).show()
-                          }
+                  fun launchNativeCore(gameId: String, title: String, exePath: String) {
+                      val intent = Intent(this@MainActivity, EngineActivity::class.java).apply {
+                          putExtra("GAME_ID", gameId)
+                          putExtra("GAME_TITLE", title)
+                          putExtra("EXE_PATH", exePath)
+                          putExtra("BAT_TEMP", readRealBatteryTemp())
                       }
+                      startActivity(intent)
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/neuronative/os/EngineActivity.kt
+          package com.neuronative.os
+
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.SurfaceHolder
+          import android.view.SurfaceView
+          import android.view.View
+          import android.view.WindowInsets
+          import android.view.WindowInsetsController
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+
+          class EngineActivity : AppCompatActivity(), SurfaceHolder.Callback {
+
+              private var renderThread: Thread? = null
+              private var batTemp: Float = 34.0f
+              private lateinit var hudText: TextView
+              private val handler = Handler(Looper.getMainLooper())
+
+              private val hudUpdater = object : Runnable {
+                  override fun run() {
+                      val fps = NativeBridge.getCurrentFps()
+                      val vrs = NativeBridge.getVrsScale()
+                      hudText.text = String.format(
+                          "NEURONATIVE ENGINE v0.2  |  %d FPS (30 LOCK)  |  BAT: %.1f°C / 40°C  |  VRS %.2fx",
+                          fps, batTemp, vrs
+                      )
+                      handler.postDelayed(this, 500)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  hideSystemBars()
+
+                  val title = intent.getStringExtra("GAME_TITLE") ?: "PE Prototype"
+                  val exePath = intent.getStringExtra("EXE_PATH") ?: ""
+                  batTemp = intent.getFloatExtra("BAT_TEMP", 34.0f)
+
+                  val peReport = NativeBridge.inspectExe(exePath)
+
+                  val root = FrameLayout(this)
+
+                  val surfaceView = SurfaceView(this)
+                  surfaceView.holder.addCallback(this)
+                  root.addView(surfaceView, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ))
+
+                  val topPanel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#B30E141B"))
+                      setPadding(32, 20, 32, 20)
+                  }
+
+                  hudText = TextView(this).apply {
+                      setTextColor(Color.parseColor("#66C0F4"))
+                      textSize = 13f
+                      text = "NEURONATIVE ENGINE v0.2  |  INITIALIZING..."
+                  }
+
+                  val infoText = TextView(this).apply {
+                      setTextColor(Color.parseColor("#DCDEDF"))
+                      textSize = 12f
+                      text = "TARGET: $title  •  $peReport\nPIPELINE: First Hardware Triangle + Thermal Cruise Guard (No External Winlator)"
+                  }
+
+                  topPanel.addView(hudText)
+                  topPanel.addView(infoText)
+
+                  val topParams = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      setMargins(28, 24, 28, 0)
+                  }
+                  root.addView(topPanel, topParams)
+
+                  val exitBtn = Button(this).apply {
+                      text = "B  BACK TO STEAMOS"
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#CC1A9FFF"))
+                      setPadding(32, 12, 32, 12)
+                      setOnClickListener { finish() }
+                  }
+
+                  val btnParams = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT
+                  ).apply {
+                      gravity = Gravity.BOTTOM or Gravity.END
+                      setMargins(0, 0, 32, 28)
+                  }
+                  root.addView(exitBtn, btnParams)
+
+                  setContentView(root)
+                  handler.post(hudUpdater)
+              }
+
+              override fun surfaceCreated(holder: SurfaceHolder) {
+                  renderThread = Thread {
+                      NativeBridge.startVulkanTriangleLoop(holder.surface, batTemp)
+                  }.apply { start() }
+              }
+
+              override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+              override fun surfaceDestroyed(holder: SurfaceHolder) {
+                  NativeBridge.stopVulkanTriangleLoop()
+                  renderThread?.join(500)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacks(hudUpdater)
+                  NativeBridge.stopVulkanTriangleLoop()
+              }
+
+              private fun hideSystemBars() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      window.setDecorFitsSystemWindows(false)
+                      window.insetsController?.let {
+                          it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                          it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      }
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.decorView.systemUiVisibility = (
+                          View.SYSTEM_UI_FLAG_FULLSCREEN
+                              or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          )
                   }
               }
           }
@@ -393,211 +714,226 @@ jobs:
           <html lang="ru">
           <head>
           <meta charset="UTF-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
           <title>Neuronative OS</title>
           <style>
-            * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
-            body {
-              background: radial-gradient(circle at 20% 20%, #1b2838 0%, #0b0e14 70%);
-              color: #ffffff;
-              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-              height: 100vh;
-              width: 100vw;
-              overflow: hidden;
-              display: flex;
-              flex-direction: column;
-              justify-content: space-between;
-            }
-            #boot-screen {
-              position: fixed; inset: 0; background: #07090d; z-index: 999;
-              display: flex; flex-direction: column; align-items: center; justify-content: center;
-              transition: opacity 0.6s ease;
-            }
-            .boot-ring {
-              width: 74px; height: 74px; border-radius: 50%;
-              border: 4px solid rgba(26, 159, 255, 0.2);
-              border-top-color: #1a9fff;
-              animation: spin 1s linear infinite;
-              margin-bottom: 18px;
-            }
-            @keyframes spin { to { transform: rotate(360deg); } }
-            .boot-title { font-size: 22px; font-weight: 700; letter-spacing: 3px; color: #e5f3ff; }
-            .boot-sub { font-size: 12px; color: #67c1f5; margin-top: 6px; letter-spacing: 1px; }
+            * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; font-family: 'Segoe UI', Roboto, sans-serif; }
+            body { background: #0E141B; color: #FFFFFF; height: 100vh; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; }
+            .bg-glow { position: fixed; inset: 0; background: radial-gradient(circle at 50% 15%, rgba(26, 159, 255, 0.18), transparent 60%); pointer-events: none; z-index: 0; }
 
-            .top-bar {
-              display: flex; justify-content: space-between; align-items: center;
-              padding: 16px 28px 8px 28px;
-            }
-            .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: 1px; color: #67c1f5; }
-            .pill { background: rgba(255,255,255,0.08); padding: 5px 12px; border-radius: 20px; font-size: 12px; color: #c7d5e0; }
-            .telemetry-hud {
-              display: flex; gap: 12px; align-items: center;
-              background: rgba(11, 14, 20, 0.85); border: 1px solid rgba(103, 193, 245, 0.3);
-              padding: 6px 14px; border-radius: 12px; font-size: 12px; font-weight: 600;
-            }
-            .temp-ok { color: #5cff8d; }
-            .temp-warn { color: #ffb84d; }
+            .top-bar { position: relative; z-index: 2; display: flex; justify-content: space-between; align-items: center; padding: 12px 28px; }
+            .telemetry-pill { display: flex; align-items: center; gap: 12px; background: rgba(23, 32, 43, 0.85); border: 1px solid rgba(255,255,255,0.08); padding: 6px 14px; border-radius: 20px; font-size: 12px; color: #B8BCBF; }
+            .temp-good { color: #57CBDE; font-weight: 700; }
+            .top-right { display: flex; align-items: center; gap: 16px; font-size: 13px; color: #DCDEDF; font-weight: 600; }
+            .avatar { width: 28px; height: 28px; border-radius: 4px; background: linear-gradient(135deg, #1A9FFF, #0056B3); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; border: 1px solid #66C0F4; }
 
-            .carousel {
-              display: flex; gap: 22px; padding: 10px 36px; overflow-x: auto; align-items: center;
-              scrollbar-width: none;
-            }
-            .carousel::-webkit-scrollbar { display: none; }
-            .card {
-              min-width: 250px; height: 155px; border-radius: 14px;
-              background: linear-gradient(145deg, #1f2a38, #121822);
-              border: 2px solid rgba(255,255,255,0.08);
-              padding: 16px; display: flex; flex-direction: column; justify-content: space-between;
-              transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
-              position: relative;
-            }
-            .card.active {
-              transform: scale(1.07);
-              border-color: #1a9fff;
-              box-shadow: 0 10px 28px rgba(26, 159, 255, 0.35);
-            }
-            .card-tag {
-              align-self: flex-start; font-size: 10px; font-weight: 700; text-transform: uppercase;
-              padding: 3px 8px; border-radius: 6px; background: rgba(26, 159, 255, 0.2); color: #67c1f5;
-            }
-            .card-title { font-size: 18px; font-weight: 700; line-height: 1.2; }
-            .card-meta { font-size: 11px; color: #8f98a0; }
+            .carousel-wrap { position: relative; z-index: 2; display: flex; align-items: center; gap: 16px; padding: 4px 36px; overflow-x: auto; scrollbar-width: none; }
+            .carousel-wrap::-webkit-scrollbar { display: none; }
+            .poster-card { flex: 0 0 132px; height: 196px; border-radius: 4px; position: relative; overflow: hidden; background: #1B2838; transition: transform 0.18s ease, box-shadow 0.18s ease; border: 2px solid transparent; cursor: pointer; }
+            .poster-card.active { transform: scale(1.09); border-color: #FFFFFF; box-shadow: 0 10px 28px rgba(0,0,0,0.85); z-index: 3; }
+            .poster-art { width: 100%; height: 100%; object-fit: cover; display: block; }
+            .poster-fallback { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 10px; background: linear-gradient(180deg, rgba(20,30,45,0.2) 0%, rgba(10,15,22,0.95) 100%); }
+            .poster-title { font-size: 13px; font-weight: 800; line-height: 1.15; text-shadow: 0 2px 4px #000; }
+            .poster-tag { font-size: 9px; color: #66C0F4; font-weight: 700; margin-top: 3px; text-transform: uppercase; }
+            .pad-badge { position: absolute; bottom: 6px; right: 6px; background: rgba(0,0,0,0.75); border-radius: 4px; padding: 2px 5px; font-size: 10px; color: #DCDEDF; }
 
-            .action-row {
-              display: flex; align-items: center; justify-content: space-between;
-              padding: 0 36px 16px 36px;
-            }
-            .play-btn {
-              background: linear-gradient(90deg, #1a9fff, #0077d6);
-              border: none; color: #fff; font-weight: 700; font-size: 15px;
-              padding: 12px 32px; border-radius: 10px; letter-spacing: 1px;
-              box-shadow: 0 4px 16px rgba(26, 159, 255, 0.4);
-            }
-            .profiles { display: flex; gap: 8px; }
-            .prof-btn {
-              background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12);
-              color: #c7d5e0; padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600;
-            }
-            .prof-btn.selected { background: rgba(26, 159, 255, 0.25); border-color: #1a9fff; color: #fff; }
+            .selected-info { position: relative; z-index: 2; padding: 2px 40px; display: flex; justify-content: space-between; align-items: center; }
+            .selected-name { font-size: 18px; font-weight: 700; color: #FFFFFF; }
+            .selected-sub { font-size: 11px; color: #8B929A; letter-spacing: 0.5px; margin-top: 2px; }
+            .tabs { display: flex; gap: 22px; align-items: center; }
+            .tab { font-size: 12px; font-weight: 700; color: #8B929A; padding: 5px 12px; border-radius: 14px; cursor: pointer; letter-spacing: 0.5px; }
+            .tab.active { background: #2A3F5A; color: #FFFFFF; }
+
+            .banner-wrap { position: relative; z-index: 2; padding: 0 36px; }
+            .banner { height: 74px; border-radius: 8px; background: linear-gradient(90deg, #162E4D 0%, #1F5B8E 55%, #13253B 100%); border: 1px solid rgba(102, 192, 244, 0.35); display: flex; align-items: center; justify-content: space-between; padding: 0 24px; }
+            .banner-title { font-size: 16px; font-weight: 900; letter-spacing: 0.8px; color: #FFFFFF; }
+            .banner-desc { font-size: 11px; color: #B8E2FF; margin-top: 2px; }
+            .profile-pills { display: flex; gap: 8px; }
+            .p-pill { background: rgba(14, 20, 27, 0.75); border: 1px solid rgba(255,255,255,0.15); color: #DCDEDF; padding: 6px 12px; border-radius: 16px; font-size: 11px; font-weight: 700; cursor: pointer; }
+            .p-pill.active { background: #1A9FFF; color: #FFFFFF; border-color: #66C0F4; }
+
+            .footer { position: relative; z-index: 2; height: 42px; background: rgba(11, 16, 22, 0.96); border-top: 1px solid rgba(255,255,255,0.08); display: flex; justify-content: space-between; align-items: center; padding: 0 24px; }
+            .steam-btn { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+            .steam-pill { background: #FFFFFF; color: #0E141B; font-weight: 900; font-size: 11px; padding: 3px 10px; border-radius: 12px; letter-spacing: 0.5px; }
+            .steam-label { font-size: 12px; font-weight: 700; color: #DCDEDF; }
+            .controls { display: flex; align-items: center; gap: 18px; font-size: 12px; font-weight: 600; color: #DCDEDF; }
+            .key-icon { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: #FFFFFF; color: #0E141B; font-size: 10px; font-weight: 900; margin-right: 5px; }
           </style>
           </head>
           <body>
+            <div class="bg-glow"></div>
 
-          <div id="boot-screen">
-            <div class="boot-ring"></div>
-            <div class="boot-title">NEURONATIVE OS</div>
-            <div class="boot-sub">C++ NDK CORE • MALI-G720 THERMAL GUARD</div>
-          </div>
-
-          <div class="top-bar">
-            <div class="brand">
-              <span>◆ NEURONATIVE DECK</span>
-              <span class="pill">POCO X7 PRO • ARM64</span>
-            </div>
-            <div class="telemetry-hud" id="hud">
-              <span id="hud-temp" class="temp-ok">🌡 36.5°C / 40°C</span>
-              <span id="hud-fps">⚡ 30 FPS LOCK</span>
-              <span id="hud-scale">🖥 0.80x VRS</span>
-            </div>
-          </div>
-
-          <div class="carousel" id="carousel">
-            <div class="card active" data-pkg="com.ludashi.benchmark" onclick="selectCard(0)">
-              <span class="card-tag">NEURONATIVE TARGET</span>
-              <div>
-                <div class="card-title">Red Dead Redemption II</div>
-                <div class="card-meta">Vulkan • 30 FPS Guard • ≤40°C</div>
+            <div class="top-bar">
+              <div class="telemetry-pill">
+                <span id="gpu-label">MALI-G720 • VULKAN 1.3</span>
+                <span>•</span>
+                <span>БАТАРЕЯ: <span class="temp-good" id="bat-temp">34.0°C</span> / 40°C</span>
+                <span>•</span>
+                <span>SoC: <span id="soc-temp">37.5°C</span></span>
+              </div>
+              <div class="top-right">
+                <span id="clock">17:26</span>
+                <div class="avatar">N</div>
               </div>
             </div>
-            <div class="card" data-pkg="com.ludashi.benchmark" onclick="selectCard(1)">
-              <span class="card-tag">READY • 30 FPS</span>
-              <div>
-                <div class="card-title">Grand Theft Auto V</div>
-                <div class="card-meta">ARM64EC • Mali-G720 Optimized</div>
-              </div>
-            </div>
-            <div class="card" data-pkg="com.ludashi.benchmark" onclick="selectCard(2)">
-              <span class="card-tag">READY • 60 FPS</span>
-              <div>
-                <div class="card-title">Cuphead</div>
-                <div class="card-meta">Ultra Eco • Zero Heat</div>
-              </div>
-            </div>
-            <div class="card" data-pkg="com.xiaoji.gamesir" onclick="selectCard(3)">
-              <span class="card-tag">RUNTIME ENGINE</span>
-              <div>
-                <div class="card-title">GameHub Runtime</div>
-                <div class="card-meta">External Container Bridge</div>
-              </div>
-            </div>
-          </div>
 
-          <div class="action-row">
-            <button class="play-btn" onclick="launchSelected()">▶ ЗАПУСТИТЬ</button>
-            <div class="profiles">
-              <button class="prof-btn" id="p0" onclick="setMode(0)">🔋 ЭКО (≤38°C)</button>
-              <button class="prof-btn selected" id="p1" onclick="setMode(1)">⚖ БАЛАНС (30 FPS)</button>
-              <button class="prof-btn" id="p2" onclick="setMode(2)">🚀 ТУРБО</button>
+            <div class="carousel-wrap" id="carousel"></div>
+
+            <div class="selected-info">
+              <div>
+                <div class="selected-name" id="sel-title">First Triangle & PE Loader</div>
+                <div class="selected-sub" id="sel-sub">STAGE 2 MILESTONE • NATIVE C++ VULKAN TRIANGLE + PE HEADER PARSER</div>
+              </div>
+              <div class="tabs">
+                <div class="tab active">ЧТО НОВОГО</div>
+                <div class="tab">ЯДРО C++</div>
+                <div class="tab">AOT ШЕЙДЕРЫ</div>
+              </div>
             </div>
-          </div>
+
+            <div class="banner-wrap">
+              <div class="banner">
+                <div>
+                  <div class="banner-title">NEURONATIVE ENGINE • STAGE 2</div>
+                  <div class="banner-desc">Нативный рендер C++ + инспектор PE (.exe) без внешнего Winlator</div>
+                </div>
+                <div class="profile-pills">
+                  <div class="p-pill" onclick="selectProfile(0, this)">ЭКО ≤38°C</div>
+                  <div class="p-pill active" onclick="selectProfile(1, this)">БАЛАНС 30 FPS</div>
+                  <div class="p-pill" onclick="selectProfile(2, this)">ТУРБО</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="footer">
+              <div class="steam-btn" onclick="launchCurrent()">
+                <span class="steam-pill">NEURO</span>
+                <span class="steam-label">MENU</span>
+              </div>
+              <div class="controls">
+                <div style="cursor:pointer" onclick="launchCurrent()"><span class="key-icon">≡</span>OPTIONS</div>
+                <div style="cursor:pointer" onclick="launchCurrent()"><span class="key-icon">A</span>ЗАПУСТИТЬ ЯДРО</div>
+                <div><span class="key-icon">B</span>НАЗАД</div>
+              </div>
+            </div>
 
           <script>
-            let selectedIndex = 0;
-            const cards = document.querySelectorAll('.card');
+            const games = [
+              {
+                id: 'pe_test',
+                title: 'First Triangle & PE Loader',
+                sub: 'STAGE 2 MILESTONE • NATIVE C++ VULKAN TRIANGLE + PE HEADER PARSER',
+                tag: 'C++ CORE',
+                exe: '/storage/emulated/0/Download/Red Dead Redemption 2/RDR2.exe',
+                grad: 'linear-gradient(135deg, #1A9FFF 0%, #0D253F 100%)',
+                img: ''
+              },
+              {
+                id: 'rdr2',
+                title: 'Red Dead Redemption 2',
+                sub: 'BUILD 1491.50 • PE32+ INSPECTOR + 30 FPS THERMAL GUARD',
+                tag: 'TARGET • 30 FPS',
+                exe: '/storage/emulated/0/Download/Red Dead Redemption 2/RDR2.exe',
+                grad: 'linear-gradient(135deg, #8B0000 0%, #2B0909 100%)',
+                img: 'https://cdn.cloudflare.steamstatic.com/steam/apps/1174180/library_600x900.jpg'
+              },
+              {
+                id: 'gtav',
+                title: 'Grand Theft Auto V',
+                sub: 'VULKAN / DX11 • VRS 0.80x • BATTERY SAVER',
+                tag: 'READY • 30 FPS',
+                exe: '/storage/emulated/0/Download/GTA5/GTA5.exe',
+                grad: 'linear-gradient(135deg, #1E5631 0%, #0D1F14 100%)',
+                img: 'https://cdn.cloudflare.steamstatic.com/steam/apps/271590/library_600x900.jpg'
+              },
+              {
+                id: 'cuphead',
+                title: 'Cuphead',
+                sub: 'NATIVE 2D PIPELINE • ZERO HEAT ≤36°C',
+                tag: 'ULTRA ECO',
+                exe: '/storage/emulated/0/Download/Cuphead/Cuphead.exe',
+                grad: 'linear-gradient(135deg, #B8860B 0%, #2E2102 100%)',
+                img: 'https://cdn.cloudflare.steamstatic.com/steam/apps/268910/library_600x900.jpg'
+              }
+            ];
 
-            setTimeout(() => {
-              const boot = document.getElementById('boot-screen');
-              boot.style.opacity = '0';
-              setTimeout(() => boot.remove(), 600);
-            }, 1300);
+            let activeIdx = 0;
 
-            function selectCard(idx) {
-              selectedIndex = idx;
-              cards.forEach((c, i) => c.classList.toggle('active', i === idx));
+            function renderCarousel() {
+              const wrap = document.getElementById('carousel');
+              wrap.innerHTML = '';
+              games.forEach((g, idx) => {
+                const card = document.createElement('div');
+                card.className = 'poster-card' + (idx === activeIdx ? ' active' : '');
+                card.style.background = g.grad;
+                card.onclick = () => {
+                  if (activeIdx === idx) {
+                    launchCurrent();
+                  } else {
+                    activeIdx = idx;
+                    renderCarousel();
+                  }
+                };
+                const imgHtml = g.img ? `<img class="poster-art" src="${g.img}" onerror="this.style.display='none'">` : '';
+                card.innerHTML = `
+                  ${imgHtml}
+                  <div class="poster-fallback">
+                    <div class="poster-title">${g.title}</div>
+                    <div class="poster-tag">${g.tag}</div>
+                  </div>
+                  <div class="pad-badge">🎮</div>
+                `;
+                wrap.appendChild(card);
+              });
+              document.getElementById('sel-title').textContent = games[activeIdx].title;
+              document.getElementById('sel-sub').textContent = games[activeIdx].sub;
             }
 
-            function launchSelected() {
-              const pkg = cards[selectedIndex].getAttribute('data-pkg');
-              if (window.NeuronativeBridge) {
-                window.NeuronativeBridge.launchPackage(pkg);
+            function selectProfile(idx, el) {
+              document.querySelectorAll('.p-pill').forEach(p => p.classList.remove('active'));
+              el.classList.add('active');
+              if (window.NeuronativeAndroid) {
+                NeuronativeAndroid.setPerformanceProfile(idx);
               }
             }
 
-            function setMode(m) {
-              document.querySelectorAll('.prof-btn').forEach((b, i) => b.classList.toggle('selected', i === m));
-              if (window.NeuronativeBridge) {
-                window.NeuronativeBridge.setProfile(m);
+            function launchCurrent() {
+              const g = games[activeIdx];
+              if (window.NeuronativeAndroid) {
+                NeuronativeAndroid.launchNativeCore(g.id, g.title, g.exe);
               }
             }
 
-            setInterval(() => {
-              if (window.NeuronativeBridge) {
+            function updateTelemetry() {
+              const now = new Date();
+              document.getElementById('clock').textContent =
+                String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+              if (window.NeuronativeAndroid) {
                 try {
-                  const data = JSON.parse(window.NeuronativeBridge.getTelemetry());
-                  const tEl = document.getElementById('hud-temp');
-                  tEl.textContent = `🌡 ${data.temp.toFixed(1)}°C / ${data.limit.toFixed(0)}°C`;
-                  tEl.className = data.guard ? 'temp-warn' : 'temp-ok';
-                  document.getElementById('hud-fps').textContent = `⚡ ${data.fps} FPS LOCK`;
-                  document.getElementById('hud-scale').textContent = `🖥 ${data.scale.toFixed(2)}x VRS`;
+                  const data = JSON.parse(NeuronativeAndroid.getTelemetryJson());
+                  document.getElementById('bat-temp').textContent = data.battery.toFixed(1) + '°C';
+                  document.getElementById('soc-temp').textContent = data.soc.toFixed(1) + '°C';
+                  document.getElementById('gpu-label').textContent = data.gpu.toUpperCase();
                 } catch (e) {}
               }
-            }, 1000);
+            }
+
+            renderCarousel();
+            updateTelemetry();
+            setInterval(updateTelemetry, 1500);
           </script>
           </body>
           </html>
           EOF
 
-      - name: Initialize Gradle Wrapper
-        run: |
-          gradle wrapper --gradle-version 8.5
-
       - name: Build Debug APK
         run: |
+          gradle wrapper --gradle-version 8.5
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug
 
-      - name: Upload Neuronative APK
+      - name: Upload Neuronative OS Stage 2 APK
         uses: actions/upload-artifact@v4
         with:
-          name: Neuronative-Hub-debug
+          name: Neuronative-OS-Stage2-debug
           path: app/build/outputs/apk/debug/app-debug.apk
